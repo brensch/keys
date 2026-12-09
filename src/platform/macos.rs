@@ -126,6 +126,9 @@ fn run_tap_thread(ready: mpsc::SyncSender<Result<(), String>>) {
             if let Some(port) = callback_port.get() {
                 unsafe { CGEventTapEnable(port.as_concrete_TypeRef(), true) };
             }
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.recover(proxy);
+            }
             return CallbackResult::Keep;
         }
         match state.try_borrow_mut() {
@@ -340,6 +343,18 @@ impl TapState {
             event.set_flags(CGEventFlags::from_bits_retain(flags));
         }
         CallbackResult::Keep
+    }
+
+    /// While the tap was disabled, key-ups went past it unseen. Release everything it
+    /// was holding and forget those presses entirely: a later stray key-up is harmless,
+    /// whereas a slot left waiting for a release that already happened would swallow
+    /// the key's next press. The layer stays on only if Caps Lock is still down.
+    fn recover(&mut self, proxy: CGEventTapProxy) {
+        self.release_all(proxy, 0);
+        self.held = [None; InputKey::COUNT];
+        self.held_count = 0;
+        // SAFETY: plain query of the hardware key state.
+        self.layer_held = unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, KEYCODE_F18) };
     }
 
     fn release_all(&mut self, proxy: CGEventTapProxy, flags: u64) {
@@ -637,7 +652,12 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventSourceKeyState(state: i32, key: CGKeyCode) -> bool;
 }
+
+/// `kCGEventSourceStateHIDSystemState`: the keyboard as the hardware reports it, before
+/// any event tap.
+const HID_SYSTEM_STATE: i32 = 1;
 
 // macOS virtual key codes (`kVK_*`) for the keys nocaps sends.
 const KEY_RETURN: CGKeyCode = 0x24;

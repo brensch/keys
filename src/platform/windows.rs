@@ -21,6 +21,9 @@ const WITH_WIN: u16 = 0x200;
 const WORKSPACE_MARK: u16 = 0x400;
 /// Held target of a bound key with no Windows behaviour yet (window focus): swallowed.
 const NOTHING_MARK: u16 = 0x800;
+/// Held target of a key pressed outside the layer: it stays an ordinary key until
+/// released, even if Caps Lock goes down while it auto-repeats.
+const PLAIN_MARK: u16 = 0x1000;
 static WORKSPACE_HELD: AtomicBool = AtomicBool::new(false);
 const CHORD_MODIFIERS: [(u16, u16); 2] = [(WITH_CONTROL, VK_LCONTROL.0), (WITH_WIN, VK_LWIN.0)];
 
@@ -53,7 +56,9 @@ fn run_hook_thread(ready: mpsc::SyncSender<std::result::Result<u32, String>>) {
     // Explicitly create this thread's message queue before publishing its ID.
     let _ = unsafe { PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE) };
 
-    if !unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }.as_bool() {
+    // Every keystroke in the system waits for this thread's hook to return.
+    if !unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }.as_bool()
+    {
         log::warn!("Windows denied high priority for the keyboard thread");
     }
 
@@ -112,49 +117,58 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
 
-    let source = key_from_windows_scan(event.scanCode, event.flags.0 & LLKHF_EXTENDED.0 != 0);
-    if let Some(source) = source {
-        let held = &HELD_TARGETS[source.index()];
-        let target = held.load(Ordering::Relaxed);
-        if is_up && target != 0 {
-            held.store(0, Ordering::Relaxed);
-        }
+    let Some(source) = key_from_windows_scan(event.scanCode, event.flags.0 & LLKHF_EXTENDED.0 != 0)
+    else {
+        return call_next_hook(code, wparam, lparam);
+    };
+    // Every physical press is classified once, on its first key-down, and its
+    // auto-repeats and release follow that classification. A key already down when
+    // Caps Lock goes down keeps typing itself; a layered key keeps sending what it
+    // first sent even if the workspace key changes mid-press.
+    let held = &HELD_TARGETS[source.index()];
+    let target = held.load(Ordering::Relaxed);
+    if is_up && target != 0 {
+        held.store(0, Ordering::Relaxed);
+    }
+    match target {
+        0 => {}
+        PLAIN_MARK => return call_next_hook(code, wparam, lparam),
         // Caps Lock was released first, so the target is already up: swallow the rest
         // of this physical press, including auto-repeat, so no unmatched key-up leaks.
-        if target == RELEASE_ALREADY_SENT {
-            return LRESULT(1);
-        }
-        if is_up && target == WORKSPACE_MARK {
-            WORKSPACE_HELD.store(false, Ordering::Relaxed);
-            return LRESULT(1);
-        }
-        if target == WORKSPACE_MARK || target == NOTHING_MARK {
+        RELEASE_ALREADY_SENT | NOTHING_MARK => return LRESULT(1),
+        WORKSPACE_MARK => {
             if is_up {
-                held.store(0, Ordering::Relaxed);
+                WORKSPACE_HELD.store(false, Ordering::Relaxed);
             }
             return LRESULT(1);
         }
-        if is_up && target != 0 {
-            send_target(target, false);
+        _ => {
+            if is_up {
+                send_target(target, false);
+            } else {
+                send_inputs(&[key_input(target & 0xFF, true)]);
+            }
             return LRESULT(1);
         }
     }
-
-    if is_down && CAPS_CAPTURED.load(Ordering::Relaxed) {
-        if let Some(source) = source {
-            if let Some(action) = BINDINGS.action_for(source) {
-                let target = windows_code(action, WORKSPACE_HELD.load(Ordering::Relaxed));
-                HELD_TARGETS[source.index()].store(target, Ordering::Relaxed);
-                if target == WORKSPACE_MARK {
-                    WORKSPACE_HELD.store(true, Ordering::Relaxed);
-                } else if target != NOTHING_MARK {
-                    send_target(target, true);
-                }
-                return LRESULT(1);
-            }
-        }
+    if is_up {
+        // Pressed before nocaps started: nothing to translate.
+        return call_next_hook(code, wparam, lparam);
     }
 
+    if CAPS_CAPTURED.load(Ordering::Relaxed) {
+        if let Some(action) = BINDINGS.action_for(source) {
+            let target = windows_code(action, WORKSPACE_HELD.load(Ordering::Relaxed));
+            held.store(target, Ordering::Relaxed);
+            if target == WORKSPACE_MARK {
+                WORKSPACE_HELD.store(true, Ordering::Relaxed);
+            } else if target != NOTHING_MARK {
+                send_target(target, true);
+            }
+            return LRESULT(1);
+        }
+    }
+    held.store(PLAIN_MARK, Ordering::Relaxed);
     call_next_hook(code, wparam, lparam)
 }
 
@@ -162,23 +176,41 @@ fn call_next_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Sends a held target, with its chord modifiers pressed first and released last.
+/// Sends a held target, with its chord modifiers pressed first and released last, as
+/// one `SendInput` call so no other input can land between the modifiers and the key.
 fn send_target(target: u16, down: bool) {
+    let mut inputs = [INPUT::default(); 1 + CHORD_MODIFIERS.len()];
+    let mut count = 0;
+    let mut push = |input| {
+        inputs[count] = input;
+        count += 1;
+    };
     let key = target & 0xFF;
     if !down {
-        send_key(key, false);
+        push(key_input(key, false));
     }
     for (bit, modifier) in CHORD_MODIFIERS {
         if target & bit != 0 {
-            send_key(modifier, down);
+            push(key_input(modifier, down));
         }
     }
     if down {
-        send_key(key, true);
+        push(key_input(key, true));
     }
+    send_inputs(&inputs[..count]);
 }
 
 fn send_key(code: u16, down: bool) {
+    send_inputs(&[key_input(code, down)]);
+}
+
+fn send_inputs(inputs: &[INPUT]) {
+    unsafe {
+        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn key_input(code: u16, down: bool) -> INPUT {
     let mut flags = if down {
         KEYBD_EVENT_FLAGS(0)
     } else {
@@ -187,18 +219,18 @@ fn send_key(code: u16, down: bool) {
     if is_extended(code) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    let input = INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(code),
+                // Apps that read scan codes (games, terminals, remote desktops) would
+                // otherwise see scan code 0 for every translated key.
+                wScan: unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VK_TO_VSC) } as u16,
                 dwFlags: flags,
                 ..Default::default()
             },
         },
-    };
-    unsafe {
-        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
     }
 }
 
@@ -217,6 +249,9 @@ fn release_held_targets(swallow_physical_release: bool) {
     };
     for target in &HELD_TARGETS {
         let held = target.load(Ordering::Relaxed);
+        if held == PLAIN_MARK {
+            continue;
+        }
         if held == WORKSPACE_MARK || held == NOTHING_MARK {
             if held == WORKSPACE_MARK {
                 WORKSPACE_HELD.store(false, Ordering::Relaxed);
