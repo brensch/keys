@@ -40,13 +40,16 @@ fn elevate_input_thread() {
         ThreadPriority::Max,
         realtime,
     ) {
-        // Every keyboard worker asks, so only the first refusal is worth a warning.
+        // Desktop users rarely hold CAP_SYS_NICE, but rtkit (installed alongside
+        // PipeWire) hands realtime priority to threads of the active session.
         #[cfg(target_os = "linux")]
-        {
+        if let Err(rtkit_error) = linux::rtkit_realtime() {
+            // Every keyboard worker asks, so only the first refusal is worth a warning.
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 log::warn!(
-                    "realtime input priority denied ({error}); grant CAP_SYS_NICE to enable it"
+                    "realtime input priority denied ({error}; rtkit: {rtkit_error}); \
+                     keyboard threads run at normal priority"
                 )
             });
         }
