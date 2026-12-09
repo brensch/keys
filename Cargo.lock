@@ -2062,6 +2062,8 @@ dependencies = [
  "enigo",
  "env_logger",
  "evdev",
+ "gio",
+ "glib",
  "gtk",
  "ico",
  "image",

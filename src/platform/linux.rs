@@ -310,6 +310,59 @@ impl Watcher {
     }
 }
 
+/// Asks rtkit to make the calling thread realtime (SCHED_RR) at the highest priority it
+/// allows. rtkit only obliges processes whose RLIMIT_RTTIME is within its own cap, so
+/// that is set first: a thread at realtime priority that spins without blocking for
+/// that long is stopped by the kernel, which a worker blocked in `read` never does.
+pub(super) fn rtkit_realtime() -> Result<()> {
+    use gio::prelude::*;
+
+    const NAME: &str = "org.freedesktop.RealtimeKit1";
+    const PATH: &str = "/org/freedesktop/RealtimeKit1";
+    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)?;
+    let call = |interface: &str, method: &str, args: glib::Variant| {
+        bus.call_sync(
+            Some(NAME),
+            PATH,
+            interface,
+            method,
+            Some(&args),
+            None,
+            gio::DBusCallFlags::NONE,
+            1000,
+            gio::Cancellable::NONE,
+        )
+    };
+    let property = |name: &str| -> Result<glib::Variant> {
+        let reply = call("org.freedesktop.DBus.Properties", "Get", (NAME, name).to_variant())?;
+        reply
+            .child_value(0)
+            .as_variant()
+            .ok_or_else(|| anyhow!("rtkit returned no {name}"))
+    };
+
+    let max_rttime = property("RTTimeUSecMax")?
+        .get::<i64>()
+        .ok_or_else(|| anyhow!("rtkit's RTTimeUSecMax is not an integer"))?;
+    let priority = property("MaxRealtimePriority")?
+        .get::<i32>()
+        .ok_or_else(|| anyhow!("rtkit's MaxRealtimePriority is not an integer"))?;
+    let limit = libc::rlimit {
+        rlim_cur: max_rttime as libc::rlim_t,
+        rlim_max: max_rttime as libc::rlim_t,
+    };
+    // SAFETY: `limit` is a valid rlimit for the duration of the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &limit) } != 0 {
+        return Err(io::Error::last_os_error()).context("limit realtime CPU time for rtkit");
+    }
+    // SAFETY: gettid has no preconditions.
+    let thread = unsafe { libc::gettid() } as u64;
+    call(NAME, "MakeThreadRealtime", (thread, priority as u32).to_variant())?;
+    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+    ANNOUNCED.call_once(|| info!("keyboard threads run at realtime priority {priority} via rtkit"));
+    Ok(())
+}
+
 fn watch_input_dir() -> io::Result<OwnedFd> {
     // SAFETY: plain syscalls; the returned descriptor is checked before being owned.
     unsafe {
@@ -344,9 +397,7 @@ fn is_keyboard(device: &RawDevice) -> bool {
     })
 }
 
-/// Keys this worker currently holds down on the virtual keyboard, so they can all be
-/// released if the physical keyboard vanishes mid-press (otherwise a Shift held while
-/// unplugging a dock stays stuck down).
+/// A set of key codes, one bit each.
 struct HeldKeys([u64; KEY_SLOTS / 64]);
 
 impl HeldKeys {
@@ -428,139 +479,246 @@ fn mode_active(mode: usize) -> bool {
 /// the kernel's own SYN_REPORT frame markers are forwarded instead of adding new ones.
 fn run_device(mut device: RawDevice, mut output: File, name: &str) {
     super::elevate_input_thread();
-    let mut held_targets = [None; InputKey::COUNT];
-    let mut held = HeldKeys::new();
-    let mut captured_caps = false;
-    let mut mode_holds = [0usize; 2];
-    let mut translated = Vec::with_capacity(64);
+    let mut worker = Worker::new();
+    // Set by SYN_DROPPED: the kernel's buffer for this reader overflowed, so events up
+    // to the next SYN_REPORT are partial and the key state must be re-read afterwards.
+    let mut dropping = false;
+    let mut resync = false;
 
     loop {
-        translated.clear();
-        let mut has_keys = false;
+        worker.out.clear();
         let events = match device.fetch_events() {
             Ok(events) => events,
+            // A signal landing mid-read is not the keyboard going away.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 if error.raw_os_error() == Some(libc::ENODEV) {
                     info!("{name} disconnected");
                 } else {
                     error!("stopped reading {name}: {error}");
                 }
-                cleanup_state(captured_caps, mode_holds, &held, &mut output);
+                worker.release_all(&mut output);
                 return;
             }
         };
 
         for event in events {
             match event.event_type() {
-                EventType::KEY => {}
-                EventType::SYNCHRONIZATION if event.code() == SynchronizationCode::SYN_REPORT.0 => {
-                    translated.push(event);
-                    continue;
+                EventType::KEY if !dropping => {
+                    worker.key(KeyCode::new(event.code()), event.value());
                 }
-                _ => continue,
-            }
-
-            let source = KeyCode::new(event.code());
-            let value = event.value();
-            if source == KeyCode::KEY_CAPSLOCK {
-                if value == 1 && !captured_caps && BINDINGS.is_enabled() {
-                    captured_caps = true;
-                    LAYER_HOLDERS.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if value == 0 && captured_caps {
-                    captured_caps = false;
-                    LAYER_HOLDERS.fetch_sub(1, Ordering::Relaxed);
-                    continue;
-                }
-                if captured_caps {
-                    continue;
-                }
-            }
-
-            let input_key = key_from_linux(source);
-            let target = match value {
-                0 => input_key
-                    .and_then(|key| held_targets[key.index()].take())
-                    .unwrap_or(Target::plain(source)),
-                2 => input_key
-                    .and_then(|key| held_targets[key.index()])
-                    .unwrap_or(Target::plain(source)),
-                _ if LAYER_HOLDERS.load(Ordering::Relaxed) > 0 => {
-                    match input_key.and_then(|key| Some((key, BINDINGS.action_for(key)?))) {
-                        Some((key, action)) if mode_of(action).is_some() => {
-                            let mode = mode_of(action).unwrap_or_default();
-                            mode_holds[mode] += 1;
-                            MODE_HOLDERS[mode].fetch_add(1, Ordering::Relaxed);
-                            let target = Target {
-                                mode,
-                                ..Target::plain(KeyCode::KEY_RESERVED)
-                            };
-                            held_targets[key.index()] = Some(target);
-                            target
-                        }
-                        Some((key, action)) => {
-                            let target = press_chord(action, &mut held, &mut translated);
-                            held_targets[key.index()] = Some(target);
-                            target
-                        }
-                        None => Target::plain(source),
+                EventType::SYNCHRONIZATION => match SynchronizationCode(event.code()) {
+                    SynchronizationCode::SYN_REPORT if dropping => {
+                        dropping = false;
+                        resync = true;
                     }
-                }
-                _ => Target::plain(source),
-            };
-
-            if target.key == KeyCode::KEY_RESERVED {
-                if value == 0 {
-                    mode_holds[target.mode] -= 1;
-                    MODE_HOLDERS[target.mode].fetch_sub(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-            has_keys = true;
-            held.record(target.key.code(), value);
-            translated.push(InputEvent::new(EventType::KEY.0, target.key.code(), value));
-            if value == 0 && target.modifiers != 0 {
-                for (bit, modifier) in CHORD_MODIFIERS.iter().enumerate() {
-                    if target.modifiers & (1 << bit) != 0 {
-                        held.record(modifier.code(), 0);
-                        translated.push(InputEvent::new(EventType::KEY.0, modifier.code(), 0));
-                    }
-                }
+                    SynchronizationCode::SYN_REPORT => worker.sync(),
+                    SynchronizationCode::SYN_DROPPED => dropping = true,
+                    _ => {}
+                },
+                _ => {}
             }
         }
 
-        // A batch whose only key event was Caps Lock leaves nothing worth writing.
-        if has_keys {
-            if let Err(error) = output.write_all(as_bytes(&translated)) {
+        if resync {
+            resync = false;
+            match device.get_key_state() {
+                Ok(state) => worker.resync(&state, name),
+                Err(error) => warn!("could not re-read {name}'s keys after an overflow: {error}"),
+            }
+        }
+
+        // Empty when the batch held only Caps Lock or other swallowed events. Frames
+        // split across reads are still closed: `sync` emits the late SYN_REPORT.
+        if !worker.out.is_empty() {
+            if let Err(error) = output.write_all(as_bytes(&worker.out)) {
                 error!("stopped writing events for {name}: {error}");
-                cleanup_state(captured_caps, mode_holds, &held, &mut output);
+                worker.release_all(&mut output);
                 return;
             }
         }
     }
 }
 
-/// Presses the modifiers `action`'s shortcut needs that aren't already down, in their
-/// own frame so the compositor sees them before the key, and returns what to send.
-fn press_chord(action: Action, held: &mut HeldKeys, out: &mut Vec<InputEvent>) -> Target {
-    let mut target = Target::plain(linux_action_code(action));
-    let wanted = chord_modifiers(action, mode_active(MODE_WORKSPACE), mode_active(MODE_FOCUS));
-    for (bit, modifier) in CHORD_MODIFIERS.iter().enumerate() {
-        if wanted & (1 << bit) != 0 && !held.is_down(*modifier) {
-            target.modifiers |= 1 << bit;
-            held.record(modifier.code(), 1);
-            out.push(InputEvent::new(EventType::KEY.0, modifier.code(), 1));
+/// One keyboard's translation state.
+struct Worker {
+    held_targets: [Option<Target>; InputKey::COUNT],
+    /// Keys this worker holds down on the virtual keyboard.
+    held: HeldKeys,
+    /// Keys down on the physical keyboard, as its events reported them.
+    pressed: HeldKeys,
+    captured_caps: bool,
+    mode_holds: [usize; 2],
+    /// Key events emitted since the last SYN_REPORT, possibly in an earlier batch.
+    unsynced: bool,
+    out: Vec<InputEvent>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        Self {
+            held_targets: [None; InputKey::COUNT],
+            held: HeldKeys::new(),
+            pressed: HeldKeys::new(),
+            captured_caps: false,
+            mode_holds: [0; 2],
+            unsynced: false,
+            out: Vec::with_capacity(64),
         }
     }
-    if target.modifiers != 0 {
-        out.push(InputEvent::new(
-            EventType::SYNCHRONIZATION.0,
-            SynchronizationCode::SYN_REPORT.0,
-            0,
-        ));
+
+    fn emit(&mut self, code: KeyCode, value: i32) {
+        self.held.record(code.code(), value);
+        self.out.push(InputEvent::new(EventType::KEY.0, code.code(), value));
+        self.unsynced = true;
     }
-    target
+
+    /// Closes the current frame, if it has anything in it. Frames with no key events
+    /// (Caps Lock alone, a mode key) are dropped rather than forwarded empty.
+    fn sync(&mut self) {
+        if self.unsynced {
+            self.unsynced = false;
+            self.out.push(InputEvent::new(
+                EventType::SYNCHRONIZATION.0,
+                SynchronizationCode::SYN_REPORT.0,
+                0,
+            ));
+        }
+    }
+
+    fn key(&mut self, source: KeyCode, value: i32) {
+        // Duplicates can only come from a resync racing events already queued behind
+        // it; the kernel would discard them on the virtual keyboard anyway.
+        let down = self.pressed.is_down(source);
+        match value {
+            0 if !down => return,
+            1 if down => return,
+            2 if !down => return,
+            _ => self.pressed.record(source.code(), value),
+        }
+
+        if source == KeyCode::KEY_CAPSLOCK {
+            if value == 1 && !self.captured_caps && BINDINGS.is_enabled() {
+                self.captured_caps = true;
+                LAYER_HOLDERS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if value == 0 && self.captured_caps {
+                self.captured_caps = false;
+                LAYER_HOLDERS.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            if self.captured_caps {
+                return;
+            }
+        }
+
+        let input_key = key_from_linux(source);
+        let target = match value {
+            0 => input_key
+                .and_then(|key| self.held_targets[key.index()].take())
+                .unwrap_or(Target::plain(source)),
+            2 => input_key
+                .and_then(|key| self.held_targets[key.index()])
+                .unwrap_or(Target::plain(source)),
+            _ if LAYER_HOLDERS.load(Ordering::Relaxed) > 0 => {
+                match input_key.and_then(|key| Some((key, BINDINGS.action_for(key)?))) {
+                    Some((key, action)) => {
+                        let target = match mode_of(action) {
+                            Some(mode) => {
+                                self.mode_holds[mode] += 1;
+                                MODE_HOLDERS[mode].fetch_add(1, Ordering::Relaxed);
+                                Target {
+                                    mode,
+                                    ..Target::plain(KeyCode::KEY_RESERVED)
+                                }
+                            }
+                            None => self.press_chord(action),
+                        };
+                        self.held_targets[key.index()] = Some(target);
+                        target
+                    }
+                    None => Target::plain(source),
+                }
+            }
+            _ => Target::plain(source),
+        };
+
+        if target.key == KeyCode::KEY_RESERVED {
+            if value == 0 {
+                self.mode_holds[target.mode] -= 1;
+                MODE_HOLDERS[target.mode].fetch_sub(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.emit(target.key, value);
+        if value == 0 && target.modifiers != 0 {
+            for (bit, modifier) in CHORD_MODIFIERS.iter().enumerate() {
+                if target.modifiers & (1 << bit) != 0 {
+                    self.emit(*modifier, 0);
+                }
+            }
+        }
+    }
+
+    /// Presses the modifiers `action`'s shortcut needs that aren't already down, in their
+    /// own frame so the compositor sees them before the key, and returns what to send.
+    fn press_chord(&mut self, action: Action) -> Target {
+        let mut target = Target::plain(linux_action_code(action));
+        let wanted =
+            chord_modifiers(action, mode_active(MODE_WORKSPACE), mode_active(MODE_FOCUS));
+        for (bit, modifier) in CHORD_MODIFIERS.iter().enumerate() {
+            if wanted & (1 << bit) != 0 && !self.held.is_down(*modifier) {
+                target.modifiers |= 1 << bit;
+                self.emit(*modifier, 1);
+            }
+        }
+        self.sync();
+        target
+    }
+
+    /// After an overflow, replays the difference between what this worker last saw and
+    /// what the keyboard reports now: releases first, so nothing stays stuck down, then
+    /// presses, Caps Lock leading so keys still held on the layer come out layered.
+    fn resync(&mut self, state: &AttributeSet<KeyCode>, name: &str) {
+        warn!("{name} overflowed its kernel buffer; some keystrokes were lost, resyncing");
+        let released: Vec<u16> = self
+            .pressed
+            .codes()
+            .filter(|&code| !state.contains(KeyCode::new(code)))
+            .collect();
+        for code in released {
+            self.key(KeyCode::new(code), 0);
+        }
+        self.key(KeyCode::KEY_CAPSLOCK, i32::from(state.contains(KeyCode::KEY_CAPSLOCK)));
+        for key in state.iter() {
+            if key.code() as usize >= KEY_SLOTS {
+                continue;
+            }
+            self.key(key, 1);
+        }
+        self.sync();
+    }
+
+    /// Lets go of everything this keyboard held, for when it disappears mid-press
+    /// (otherwise a Shift held while unplugging a dock stays stuck down).
+    fn release_all(&mut self, output: &mut File) {
+        if self.captured_caps {
+            LAYER_HOLDERS.fetch_sub(1, Ordering::Relaxed);
+        }
+        for (holders, holds) in MODE_HOLDERS.iter().zip(self.mode_holds) {
+            holders.fetch_sub(holds, Ordering::Relaxed);
+        }
+        self.out.clear();
+        let held: Vec<u16> = self.held.codes().collect();
+        for code in held {
+            self.emit(KeyCode::new(code), 0);
+        }
+        self.sync();
+        if !self.out.is_empty() {
+            let _ = output.write_all(as_bytes(&self.out));
+        }
+    }
 }
 
 /// Modifiers (as `CHORD_MODIFIERS` bits) an action sends with its key. GNOME, KDE and
@@ -573,27 +731,6 @@ const fn chord_modifiers(action: Action, workspace: bool, focus: bool) -> u8 {
         }
         Action::ArrowLeft | Action::ArrowRight if workspace => CTRL | ALT,
         _ => 0,
-    }
-}
-
-fn cleanup_state(captured_caps: bool, mode_holds: [usize; 2], held: &HeldKeys, output: &mut File) {
-    if captured_caps {
-        LAYER_HOLDERS.fetch_sub(1, Ordering::Relaxed);
-    }
-    for (holders, holds) in MODE_HOLDERS.iter().zip(mode_holds) {
-        holders.fetch_sub(holds, Ordering::Relaxed);
-    }
-    let mut releases: Vec<InputEvent> = held
-        .codes()
-        .map(|code| InputEvent::new(EventType::KEY.0, code, 0))
-        .collect();
-    if !releases.is_empty() {
-        releases.push(InputEvent::new(
-            EventType::SYNCHRONIZATION.0,
-            SynchronizationCode::SYN_REPORT.0,
-            0,
-        ));
-        let _ = output.write_all(as_bytes(&releases));
     }
 }
 
@@ -722,5 +859,64 @@ fn linux_action_code(action: Action) -> KeyCode {
         Action::MediaPlayPause => KeyCode::KEY_PLAYPAUSE,
         Action::MediaNext => KeyCode::KEY_NEXTSONG,
         Action::Workspace | Action::Focus => KeyCode::KEY_RESERVED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(worker: &Worker) -> Vec<(u16, u16, i32)> {
+        worker
+            .out
+            .iter()
+            .map(|event| (event.event_type().0, event.code(), event.value()))
+            .collect()
+    }
+
+    const KEY: u16 = EventType::KEY.0;
+    const SYN: u16 = EventType::SYNCHRONIZATION.0;
+
+    #[test]
+    fn a_frame_split_across_reads_is_still_closed() {
+        let mut worker = Worker::new();
+        worker.key(KeyCode::KEY_X, 1);
+        assert_eq!(keys(&worker), [(KEY, KeyCode::KEY_X.code(), 1)]);
+        // The next read holds only the frame's SYN_REPORT; it must still go out, or
+        // the press would sit in the virtual keyboard until some later key.
+        worker.out.clear();
+        worker.sync();
+        assert_eq!(keys(&worker), [(SYN, 0, 0)]);
+        // A frame with nothing in it is not forwarded.
+        worker.out.clear();
+        worker.sync();
+        assert!(worker.out.is_empty());
+    }
+
+    #[test]
+    fn resync_releases_keys_whose_release_was_dropped() {
+        let mut worker = Worker::new();
+        worker.key(KeyCode::KEY_X, 1);
+        worker.key(KeyCode::KEY_Y, 1);
+        worker.sync();
+        worker.out.clear();
+        // The overflow swallowed X's release and a press of Z; Y is still down.
+        let mut state = AttributeSet::<KeyCode>::new();
+        state.insert(KeyCode::KEY_Y);
+        state.insert(KeyCode::KEY_Z);
+        worker.resync(&state, "test");
+        assert_eq!(
+            keys(&worker),
+            [
+                (KEY, KeyCode::KEY_X.code(), 0),
+                (KEY, KeyCode::KEY_Z.code(), 1),
+                (SYN, 0, 0)
+            ]
+        );
+        // Events already queued behind the resync are now duplicates and vanish.
+        worker.out.clear();
+        worker.key(KeyCode::KEY_Z, 1);
+        worker.key(KeyCode::KEY_X, 0);
+        assert!(worker.out.is_empty());
     }
 }
